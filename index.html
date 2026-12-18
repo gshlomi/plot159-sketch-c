@@ -484,6 +484,7 @@ function rebuildFurniture(mesh) {
   };
   for (let t = 0; t < T;) {
     if (isBoxAt(t)) {
+      if (IKEA_REMOVED.has(mesh.uuid + ':' + t)) { flushOther(); t += 12; continue; }
       flushOther();
       const w = mx.x - mn.x, h = mx.y - mn.y, d = mx.z - mn.z, c = mn.clone().add(mx).multiplyScalar(0.5);
       let g = matName === 'curtain' ? pleatGeo(w, h, d, w >= d) : softBox(w, h, d, matName);
@@ -494,7 +495,7 @@ function rebuildFurniture(mesh) {
     } else { for (let k = t * 9; k < (t + 1) * 9; k++) other.push(P[k]); t++; }
   }
   flushOther();
-  if (!parts.length) return false;
+  if (!parts.length) { mesh.geometry.dispose(); mesh.geometry = new THREE.BufferGeometry(); mesh.geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(9), 3)); mesh.visible = false; mesh.userData.rebuilt = true; mesh.userData.empty = true; return true; }
   const merged = mergeGeometries(parts, false);
   if (!merged) return false;
   mesh.geometry.dispose(); mesh.geometry = merged;
@@ -552,6 +553,214 @@ function grainTexture(light, dark) {
   const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = maxAniso;
   return t;
 }
+
+// ================= IKEA furniture: the plan's furniture blocks replaced by catalogue pieces at real size =================
+// Sizes from ikea.com product pages (Dec 2026): KIVIK sofa 3-seat 228x95x83 (seat h 45, depth 60), 2-seat 190x95x83,
+// KIVIK armchair 90x95x83, LISABO chair 46x51x80 (seat 44x39, h 45), STRANDTORP table 150/205/260 x 95 x 75,
+// LISTERBY coffee table 140x60x37, SLATTUM bed 160x200 (164x206, headboard 85), 90x200 (94x206),
+// MALM chest of 2 drawers 40x48x55, PAX wardrobe h 236 d 58, LAGKAPTEN/ADILS desk 120/140 x 60 x 73, DALFRED stool.
+const IKEA_LIST = []; let IKEA_REMOVED = new Set();
+function ikeaPass(sceneRoot) {
+  const furnMeshes = [], matByName = {};
+  sceneRoot.traverse(o => { if (o.isMesh) { const mn = (o.name.split('__')[1] || ''); if (!matByName[mn]) matByName[mn] = o.material; if (/_furn__/.test(o.name)) furnMeshes.push(o); } });
+  // 1. find boxes (12 consecutive triangles filling an axis-aligned box)
+  const boxes = [];
+  for (const mesh of furnMeshes) {
+    const pos = mesh.geometry.attributes.position, idx = mesh.geometry.index; if (!idx) continue;
+    const T = idx.count / 3, lvl = mesh.name.split('_')[0], mat = mesh.name.split('__')[1];
+    const P = new Float32Array(T * 9);
+    for (let t = 0; t < T * 3; t++) { const vi = idx.getX(t); P[t * 3] = pos.getX(vi); P[t * 3 + 1] = pos.getY(vi); P[t * 3 + 2] = pos.getZ(vi); }
+    for (let t = 0; t + 12 <= T;) {
+      const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+      for (let k = t * 9; k < (t + 12) * 9; k += 3) for (let a = 0; a < 3; a++) { mn[a] = Math.min(mn[a], P[k + a]); mx[a] = Math.max(mx[a], P[k + a]); }
+      const cs = new Set(); let ok = true;
+      for (let k = t * 9; k < (t + 12) * 9 && ok; k += 3) {
+        let code = 0;
+        for (let a = 0; a < 3; a++) { const lo = Math.abs(P[k + a] - mn[a]) < 2e-3, hi = Math.abs(P[k + a] - mx[a]) < 2e-3; if (!lo && !hi) ok = false; code = code * 2 + (hi ? 1 : 0); }
+        cs.add(code);
+      }
+      if (ok && cs.size === 8) { boxes.push({ mesh, t, mat, lvl, mn, mx }); t += 12; } else t++;
+    }
+  }
+  // 2. cluster touching boxes on the same level
+  const skip = /^(curtain|art|rug1|rug2|mirror|subway|slats|glass|lamp|ceramic|cab|quartz|lacquer|steel)$/;
+  const B = boxes.filter(b => !skip.test(b.mat)), par = B.map((_, i) => i);
+  const fd = x => { while (par[x] !== x) { par[x] = par[par[x]]; x = par[x]; } return x; };
+  for (let a = 0; a < B.length; a++) for (let c = a + 1; c < B.length; c++) {
+    if (B[a].lvl !== B[c].lvl) continue;
+    let touch = true; for (let k = 0; k < 3; k++) if (B[a].mn[k] - 0.03 > B[c].mx[k] || B[c].mn[k] - 0.03 > B[a].mx[k]) touch = false;
+    if (touch) par[fd(c)] = fd(a);
+  }
+  const clusters = new Map();
+  B.forEach((b, i) => { const r = fd(i); if (!clusters.has(r)) clusters.set(r, []); clusters.get(r).push(b); });
+  // 3. classify and replace
+  const out = new Map(); // matName|lvl -> [geometries]
+  const removed = new Set();
+  const M4 = new THREE.Matrix4(), Q = new THREE.Quaternion(), UPV = new THREE.Vector3(0, 1, 0);
+  let cur = null;
+  const put = (mat, g, x, y, z, ry = 0) => {
+    g = g.index ? g.toNonIndexed() : g; for (const a of Object.keys(g.attributes)) if (!/^(position|normal)$/.test(a)) g.deleteAttribute(a);
+    if (!g.attributes.normal) g.computeVertexNormals();
+    g.applyMatrix4(M4.makeRotationY(ry).setPosition(x, y, z)); g.applyMatrix4(cur.m);
+    const k = mat + '|' + cur.lvl; if (!out.has(k)) out.set(k, []); out.get(k).push(g);
+  };
+  const rb = (w, h, d, r, seg = 3) => new RoundedBoxGeometry(w, h, d, seg, Math.min(r, Math.min(w, h, d) * 0.49));
+  const cyl = (r1, r2, h, s = 16) => new THREE.CylinderGeometry(r1, r2, h, s);
+  const puff = (g, amt) => { // cushions bulge on their top
+    const p = g.attributes.position; g.computeBoundingBox(); const bb = g.boundingBox, hx = (bb.max.x - bb.min.x) / 2, hz = (bb.max.z - bb.min.z) / 2;
+    for (let i = 0; i < p.count; i++) { const y = p.getY(i); if (y > 0) { const k = (1 - (p.getX(i) / hx) ** 2) * (1 - (p.getZ(i) / hz) ** 2); p.setY(i, y + amt * Math.max(0, k)); } }
+    g.computeVertexNormals(); return g;
+  };
+  // --- catalogue pieces, built facing +Z (back at -Z), origin on the floor at the footprint centre
+  function kivik(seats, fab) {
+    const W = seats === 1 ? 0.90 : seats === 2 ? 1.90 : 2.28, D = 0.95, H = 0.83, arm = seats === 1 ? 0.13 : 0.24, armH = 0.62;
+    const inner = W - 2 * arm, seatD = 0.60, backT = D - seatD - 0.05;
+    for (const sx of [-1, 1]) put(fab, rb(arm, armH - 0.06, D, 0.07, 4), sx * (W - arm) / 2, 0.06 + (armH - 0.06) / 2, 0);
+    put(fab, rb(inner, 0.22, D - 0.02, 0.03), 0, 0.06 + 0.11, 0);                         // base
+    put(fab, rb(inner + 0.02, 0.50, backT, 0.06, 4), 0, 0.06 + 0.25, -D / 2 + backT / 2);  // back frame
+    const n = seats === 1 ? 1 : seats, cw = inner / n;
+    for (let i = 0; i < n; i++) {
+      const x = -inner / 2 + cw * (i + 0.5);
+      put(fab, puff(rb(cw - 0.01, 0.14, seatD + 0.02, 0.06, 4), 0.02), x, 0.28 + 0.07, D / 2 - (seatD + 0.02) / 2 - 0.01);
+      const bc = rb(cw - 0.02, 0.46, 0.20, 0.08, 4); bc.rotateX(-0.2); put(fab, bc, x, 0.42 + 0.21, -D / 2 + backT + 0.08);
+    }
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) put('black', cyl(0.022, 0.018, 0.06), sx * (W / 2 - 0.08), 0.03, sz * (D / 2 - 0.08));
+    return { name: seats === 1 ? 'KIVIK armchair' : `KIVIK ${seats}-seat sofa`, size: [W, D, H] };
+  }
+  function lisabo() {
+    const W = 0.46, D = 0.51, sh = 0.45;
+    put('oak', rb(0.44, 0.025, 0.39, 0.008), 0, sh - 0.0125, 0.03);
+    for (const sx of [-1, 1]) {
+      const f = cyl(0.016, 0.012, sh - 0.025, 12); f.rotateZ(sx * 0.06); put('oak', f, sx * 0.19, (sh - 0.025) / 2, 0.19);
+      const b = cyl(0.016, 0.014, 0.80, 12); b.rotateX(-0.12); b.rotateZ(sx * 0.04); put('oak', b, sx * 0.19, 0.40, -0.17);
+    }
+    const rail = rb(0.42, 0.07, 0.022, 0.008, 4), rp = rail.attributes.position;
+    for (let i = 0; i < rp.count; i++) rp.setZ(i, rp.getZ(i) - 0.9 * rp.getX(i) ** 2);
+    rail.computeVertexNormals(); put('oak', rail, 0, 0.74, -0.215);
+    return { name: 'LISABO chair', size: [W, D, 0.80] };
+  }
+  function strandtorp(len) {
+    const L = len, W = 0.95, H = 0.75;
+    put('white', rb(L, 0.03, W, 0.006), 0, H - 0.015, 0);
+    put('walnut', rb(L - 0.16, 0.08, W - 0.16, 0.004), 0, H - 0.07, 0);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) put('walnut', rb(0.06, H - 0.03, 0.06, 0.008), sx * (L / 2 - 0.08), (H - 0.03) / 2, sz * (W / 2 - 0.08));
+    return { name: `STRANDTORP extendable table (${Math.round(len * 100)} cm)`, size: [L, W, H] };
+  }
+  function listerby() {
+    const L = 1.40, W = 0.60, H = 0.37;
+    put('oak', rb(L, 0.035, W, 0.008), 0, H - 0.0175, 0);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) put('oak', cyl(0.028, 0.022, H - 0.035, 16), sx * (L / 2 - 0.12), (H - 0.035) / 2, sz * (W / 2 - 0.09));
+    put('oak', rb(L - 0.26, 0.02, 0.05, 0.005), 0, 0.12, 0);
+    return { name: 'LISTERBY coffee table', size: [L, W, H] };
+  }
+  function slattum(width, fab) {
+    const W = width + 0.04, L = 2.06, railH = 0.30, mat = 0.20;
+    put(fab, rb(W, railH - 0.10, L, 0.05, 4), 0, 0.10 + (railH - 0.10) / 2, 0);
+    put(fab, rb(W, 0.85 - 0.10, 0.10, 0.05, 4), 0, 0.10 + 0.375, -L / 2 + 0.05);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) put('oak', cyl(0.02, 0.02, 0.10), sx * (W / 2 - 0.06), 0.05, sz * (L / 2 - 0.08));
+    put('linen', rb(width - 0.02, mat, 2.0 - 0.1, 0.06, 4), 0, railH + mat / 2 - 0.08, 0.02);
+    const duv = puff(rb(width + 0.06, 0.07, 1.40, 0.03, 4), 0.03); put('duvet', duv, 0, railH + mat - 0.05, L / 2 - 0.75);
+    const np = width > 1.2 ? 2 : 1;
+    for (let i = 0; i < np; i++) put('linen', puff(rb(np === 2 ? 0.66 : 0.6, 0.12, 0.42, 0.06, 4), 0.03), np === 2 ? (i ? 0.36 : -0.36) : 0, railH + mat + 0.02, -L / 2 + 0.38);
+    return { name: `SLATTUM upholstered bed ${width * 100}x200`, size: [W, L, 0.85] };
+  }
+  function malm2() {
+    const W = 0.40, D = 0.48, H = 0.55;
+    put('white', rb(W, H - 0.02, D - 0.02, 0.004), 0, (H - 0.02) / 2 + 0.01, -0.01);
+    for (let i = 0; i < 2; i++) put('white', rb(W - 0.01, (H - 0.04) / 2 - 0.006, 0.018, 0.003), 0, 0.02 + (H - 0.04) / 4 * (2 * i + 1), D / 2 - 0.009);
+    return { name: 'MALM chest of 2 drawers', size: [W, D, H] };
+  }
+  function pax(w) {
+    const H = 2.36, D = 0.58, n = Math.max(1, Math.round(w / 0.5)), dw = w / n;
+    put('white', rb(w, H, D - 0.02, 0.004), 0, H / 2, -0.01);
+    for (let i = 0; i < n; i++) {
+      const x = -w / 2 + dw * (i + 0.5);
+      put('oak', rb(dw - 0.004, H - 0.01, 0.018, 0.003), x, H / 2, D / 2 - 0.009);
+      put('steel', cyl(0.006, 0.006, 0.32, 8), x + (i % 2 ? -1 : 1) * (dw / 2 - 0.05), 1.05, D / 2 + 0.012);
+    }
+    return { name: `PAX wardrobe ${Math.round(w * 100)}x58x236`, size: [w, D, H] };
+  }
+  function lagkapten(len) {
+    const L = len, W = 0.60, H = 0.73;
+    put('white', rb(L, 0.025, W, 0.004), 0, H - 0.0125, 0);
+    for (const sx of [-1, 1]) for (const sz of [-1, 1]) put('black', cyl(0.019, 0.019, H - 0.025, 16), sx * (L / 2 - 0.05), (H - 0.025) / 2, sz * (W / 2 - 0.05));
+    return { name: `LAGKAPTEN/ADILS desk ${len * 100}x60`, size: [L, W, H] };
+  }
+  const walls = [], wallRay = new THREE.Raycaster(); sceneRoot.traverse(o => { if (o.isMesh && /_walls__/.test(o.name)) walls.push(o); });
+  const counts = {};
+  const note = r => { counts[r.name] = (counts[r.name] || 0) + 1; };
+  for (const cl of clusters.values()) {
+    const mats = new Set(cl.map(b => b.mat)), lvl = cl[0].lvl;
+    const all = cl.map(b => b);
+    const box = arr => { const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity]; for (const b of arr) for (let a = 0; a < 3; a++) { mn[a] = Math.min(mn[a], b.mn[a]); mx[a] = Math.max(mx[a], b.mx[a]); } return { mn, mx, c: [(mn[0] + mx[0]) / 2, (mn[1] + mx[1]) / 2, (mn[2] + mx[2]) / 2], s: [mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]] }; };
+    const floorY = box(all).mn[1];
+    const backDir = (arr, bb) => { // the tallest part marks the back
+      let top = arr[0]; for (const b of arr) if (b.mx[1] > top.mx[1] + 1e-3 || (Math.abs(b.mx[1] - top.mx[1]) < 1e-3 && (b.mx[0] - b.mn[0]) * (b.mx[2] - b.mn[2]) < (top.mx[0] - top.mn[0]) * (top.mx[2] - top.mn[2]))) top = b;
+      const dx = (top.mn[0] + top.mx[0]) / 2 - bb.c[0], dz = (top.mn[2] + top.mx[2]) / 2 - bb.c[2];
+      return Math.abs(dx) / bb.s[0] > Math.abs(dz) / bb.s[2] ? [Math.sign(dx) || 1, 0] : [0, Math.sign(dz) || -1];
+    };
+    const ryFor = ([bx, bz]) => bx ? (bx < 0 ? Math.PI / 2 : -Math.PI / 2) : (bz < 0 ? 0 : Math.PI);
+    const place = (arr, bb, depth, alignBack) => {
+      const bd = backDir(arr, bb), ry = ryFor(bd);
+      let cx = bb.c[0], cz = bb.c[2];
+      if (alignBack) { // keep the back against the same wall the plan's block touched
+        if (bd[0]) cx = (bd[0] > 0 ? bb.mx[0] : bb.mn[0]) - bd[0] * depth / 2; else cz = (bd[1] > 0 ? bb.mx[2] : bb.mn[2]) - bd[1] * depth / 2;
+      }
+      cur = { lvl, m: new THREE.Matrix4().makeRotationY(ry).setPosition(cx, floorY, cz) };
+    };
+    const dominantFab = arr => { const c = {}; for (const b of arr) if (/^fab_/.test(b.mat)) c[b.mat] = (c[b.mat] || 0) + (b.mx[0] - b.mn[0]) * (b.mx[1] - b.mn[1]) * (b.mx[2] - b.mn[2]); return Object.entries(c).sort((a, b) => b[1] - a[1])[0]?.[0] || 'fab_gray'; };
+    let used = [];
+    if (mats.has('linen') || mats.has('duvet')) {
+      const stands = cl.filter(b => b.mat === 'walnut' && Math.abs((b.mx[1] - b.mn[1]) - 0.48) < 0.05);
+      const bed = cl.filter(b => !stands.includes(b)), bb = box(bed), wShort = Math.min(bb.s[0], bb.s[2]);
+      const width = wShort > 1.3 ? 1.60 : 0.90;
+      place(bed, bb, 2.06, true); note(slattum(width, 'fab_gray')); used.push(...bed);
+      for (const s of stands) { const sb = box([s]); cur = { lvl, m: new THREE.Matrix4().makeRotationY(ryFor(backDir(bed, bb))).setPosition(sb.c[0], floorY, sb.c[2]) }; note(malm2()); used.push(s); }
+    } else if ([...mats].some(m => /^fab_/.test(m))) {
+      const bb = box(cl), L = Math.max(bb.s[0], bb.s[2]), h = bb.s[1];
+      if (h > 0.86 && L < 0.6) { place(cl, bb, 0.51, false); note(lisabo()); used = cl; }
+      else if (L >= 1.6) { place(cl, bb, 0.95, true); note(kivik(L >= 2.5 ? 3 : 2, dominantFab(cl))); used = cl; }
+      else if (L >= 0.75) { place(cl, bb, 0.95, true); note(kivik(1, dominantFab(cl))); used = cl; }
+    } else if ((mats.has('oak') || mats.has('black')) && cl.length <= 6) {
+      const bb = box(cl), L = Math.max(bb.s[0], bb.s[2]);
+      if (Math.abs(bb.s[1] - 0.75) < 0.04) {
+        const along = bb.s[0] >= bb.s[2] ? 0 : -Math.PI / 2;
+        cur = { lvl, m: new THREE.Matrix4().makeRotationY(along).setPosition(bb.c[0], floorY, bb.c[2]) };
+        if (L >= 1.8) note(strandtorp(L >= 2.4 ? 2.60 : 2.05)); else note(lagkapten(L >= 1.3 ? 1.40 : 1.20));
+        used = cl;
+      } else if (cl.length === 1 && bb.s[1] >= 2.3 && cl[0].mat === 'oak' && Math.min(bb.s[0], bb.s[2]) > 0.5 && Math.min(bb.s[0], bb.s[2]) < 0.65) {
+        const w = Math.max(bb.s[0], bb.s[2]), dep = Math.min(bb.s[0], bb.s[2]);
+        // wardrobe doors face away from the wall it stands against: guess by the nearer room centre later; use the thin axis
+        let front = bb.s[0] < bb.s[2] ? [1, 0] : [0, 1];
+        const free = dir => { wallRay.set(new THREE.Vector3(bb.c[0], floorY + 1.2, bb.c[2]), new THREE.Vector3(dir[0], 0, dir[1])); wallRay.far = 30; const h = wallRay.intersectObjects(walls, false)[0]; return h ? h.distance : 30; };
+        if (free([-front[0], -front[1]]) > free(front)) front = [-front[0], -front[1]];
+        cur = { lvl, m: new THREE.Matrix4().makeRotationY(ryFor([-front[0], -front[1]])).setPosition(bb.c[0], floorY, bb.c[2]) };
+        note(pax(w)); used = cl;
+      }
+    } else if (cl.length === 1 && cl[0].mat === 'walnut') {
+      const bb = box(cl);
+      if (Math.abs(bb.s[1] - 0.40) < 0.03 && Math.max(bb.s[0], bb.s[2]) >= 1.0) {
+        const along = bb.s[0] >= bb.s[2] ? 0 : -Math.PI / 2;
+        cur = { lvl, m: new THREE.Matrix4().makeRotationY(along).setPosition(bb.c[0], floorY, bb.c[2]) }; note(listerby()); used = cl;
+      } else if (Math.abs(bb.s[1] - 0.48) < 0.03 && bb.s[0] < 0.5) {
+        cur = { lvl, m: new THREE.Matrix4().setPosition(bb.c[0], floorY, bb.c[2]) }; note(malm2()); used = cl;
+      }
+    }
+    for (const b of used) removed.add(b.mesh.uuid + ':' + b.t);
+  }
+  // 4. merge per material and level, add to the scene
+  for (const [k, geos] of out) {
+    const [mat, lvl] = k.split('|');
+    const g = mergeGeometries(geos, false); if (!g) continue;
+    boxUV(g, UVS[mat] || 1, new THREE.Vector3());
+    const m = new THREE.Mesh(g, matByName[mat] || matByName.white);
+    m.name = `${lvl}_furn__${mat}`; m.castShadow = true; m.receiveShadow = true; m.userData.ikea = true; m.userData.rebuilt = true;
+    sceneRoot.add(m); (groups[`${lvl}_furn`] ||= []).push(m);
+  }
+  for (const [n, c] of Object.entries(counts)) IKEA_LIST.push([n, c]);
+  IKEA_REMOVED = removed; window.IKEA_LIST = IKEA_LIST; return removed;
+}
+// ================= /IKEA =================
 
 // ================= PHOTOREAL: materials and foliage =================
 const TEXL = new THREE.TextureLoader();
@@ -678,6 +887,7 @@ function photoModel(sceneRoot) {
   const wood = { d: embTex('wood_d', true, 1, 1), r: embTex('wood_r', false, 1, 1), b: embTex('wood_b', false, 1, 1) };
   const grassD = embTex('grass_d', true, 0.5, 0.5), grassN = embTex('grass_n', false, 0.5, 0.5);
   const waterN = embTex('water_n', false, 1, 1);
+  try { ikeaPass(sceneRoot); } catch (e) { console.error('ikea', e); }
   const done = new Set(), meshes = [];
   sceneRoot.traverse(o => { if (o.isMesh) meshes.push(o); });
   for (const o of meshes) {
@@ -711,7 +921,7 @@ function photoModel(sceneRoot) {
       case 'bathtile': case 'walltile': case 'subway': case 'pooltile': m.roughness = 0.12; m.normalMap = normalFrom(m.map, 4, 0); m.normalScale.set(0.6, 0.6); break;
       case 'stone': case 'coping': case 'paving': case 'pavers': case 'sidewalk': m.normalMap = normalFrom(m.map, 5, 1); m.normalScale.set(1.4, 1.4); break;
       case 'concrete': case 'asphalt': case 'roofpave': case 'slab': case 'sand': m.normalMap = normalFrom(m.map, 4, 1); m.normalScale.set(0.9, 0.9); break;
-      case 'oak': case 'walnut': { const oak = m.name === 'oak'; m.map = grainTexture(oak ? 0xd8b98e : 0xb07d58, oak ? 0xb38a5c : 0x86593a); m.map.repeat.set(1, 1.5); m.color.set(0xffffff); m.bumpMap = m.map; m.bumpScale = 0.25; m.roughness = oak ? 0.55 : 0.45; break; }
+      case 'oak': case 'walnut': { const oak = m.name === 'oak'; m.map = grainTexture(oak ? 0xd8b98e : 0xb07d58, oak ? 0xb38a5c : 0x86593a); m.map.repeat.set(1, 1.5); m.color.set(0xffffff); m.roughness = oak ? 0.55 : 0.45; break; }
       case 'slats': case 'door': m.normalMap = normalFrom(m.map, 2.5, 0); m.normalScale.set(0.35, 0.35); m.roughness = Math.min(m.roughness, 0.5); break;
       case 'wall': case 'floor': case 'paint_white': case 'paint_blue': case 'paint_sage': case 'paint_sand': case 'paint_terra':
         m.normalMap = plasterN(); m.normalMap.repeat.set(2, 2); m.normalScale.set(0.18, 0.18); m.roughness = 0.88; break;
