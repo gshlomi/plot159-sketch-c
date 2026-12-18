@@ -959,6 +959,40 @@ function photoModel(sceneRoot) {
   }
 }
 // ================= /PHOTOREAL model =================
+// ---------- walk fixes: small slab gaps at stair edges, walls across landings ----------
+function floorFoot(x, z, fromY) {
+  // highest floor under a 25 cm footprint, so a few-cm gap between slab and first step can't drop you
+  let best = null;
+  for (const [dx, dz] of [[0, 0], [0.12, 0], [-0.12, 0], [0, 0.12], [0, -0.12]]) {
+    const h = floorAt(x + dx, z + dz, fromY);
+    if (h !== null && (best === null || h > best)) best = h;
+  }
+  return best;
+}
+function trimStairWalls(root) {
+  const B = new THREE.Box3(), P = new THREE.Vector3();
+  root.traverse(o => {
+    if (!o.isMesh || !/stairs__wall$/.test(o.name)) return;
+    const oak = root.getObjectByName(o.name.replace('wall', 'oak')); if (!oak) return;
+    const pos = oak.geometry.attributes.position, idx = oak.geometry.index, n = idx ? idx.count : pos.count;
+    let land = null;
+    for (let t = 0; t + 36 <= n; t += 36) {          // 12 triangles per box
+      B.makeEmpty();
+      for (let k = 0; k < 36; k++) B.expandByPoint(P.fromBufferAttribute(pos, idx ? idx.getX(t + k) : t + k));
+      const sx = B.max.x - B.min.x, sz = B.max.z - B.min.z;
+      if (Math.max(sx, sz) > 1.6 && (!land || B.max.y > land.max.y)) land = B.clone();
+    }
+    if (!land) return;
+    const wp = o.geometry.attributes.position, wb = new THREE.Box3().setFromBufferAttribute(wp);
+    const alongZ = (wb.max.z - wb.min.z) > (wb.max.x - wb.min.x), ax = alongZ ? 'z' : 'x';
+    const lo = land.min[ax], hi = land.max[ax];
+    for (let i = 0; i < wp.count; i++) {
+      const v = alongZ ? wp.getZ(i) : wp.getX(i);
+      if (v > lo + 0.01 && v <= hi + 0.01) { const c = (lo - wb.min[ax]) > (wb.max[ax] - hi) ? lo : hi; alongZ ? wp.setZ(i, c) : wp.setX(i, c); }
+    }
+    wp.needsUpdate = true; o.geometry.computeBoundingBox(); o.geometry.computeBoundingSphere();
+  });
+}
 
 function onModel(gltf) {
   root.add(gltf.scene);
@@ -978,7 +1012,7 @@ function onModel(gltf) {
     if (BLOCK_NODES.test(n)) blockers.push(o);
     if (!see) targets.push(o);
   });
-  photoModel(gltf.scene); buildLabels(); setMode('all'); updateSun(); setView('air', true);
+  photoModel(gltf.scene); trimStairWalls(gltf.scene); buildLabels(); setMode('all'); updateSun(); setView('air', true);
   loadEl.remove();
 }
 getGLB().then(buf => new GLTFLoader().parse(buf, '', onModel, e => { loadEl.textContent = 'שגיאה בטעינת המודל'; console.error(e); }))
@@ -1101,7 +1135,7 @@ function walkStep(dt) {
       else if (goal) goal = null;
     }
   }
-  const fl = floorAt(camera.position.x, camera.position.z, feet + 0.55);
+  const fl = floorFoot(camera.position.x, camera.position.z, feet + 0.55);
   if (fl !== null) feet += (fl - feet) * Math.min(1, dt * 12);
   camera.position.y = feet + EYE;
 }
@@ -1216,7 +1250,7 @@ function xrStep(dt) {
   }
   if (xrMode === 'vr') {
     const h = camera.getWorldPosition(new THREE.Vector3());
-    const fl = floorAt(h.x, h.z, rig.position.y + 0.55);
+    const fl = floorFoot(h.x, h.z, rig.position.y + 0.55);
     if (fl !== null) rig.position.y += (fl - rig.position.y) * Math.min(1, dt * 10);
   }
 }
