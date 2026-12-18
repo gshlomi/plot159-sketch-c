@@ -129,7 +129,7 @@ details li{margin:3px 0}
       <li>המרתף נבנה לפי גיליון המרתף, עם החצר האנגלית והמדרגות אליה. מדרגות ה־U בין הקומות משוערות.</li>
       <li>גדרות להמחשה לפי עדכון 6.2024: אבן 1.50 מ' בחזית, ובצדדים 1.50 מ' וסבכה עד 2.0 מ'.</li>
       <li>מיקום השמש מחושב לפי קו רוחב 31.3° ושעון ישראל, בקירוב.</li>
-      <li>מראה ריאליסטי: שמיים פיזיקליים ותאורה סביבתית לפי שעת השמש, הצללה סביבתית (AO), זכוכית ומים שקופים עם השתקפויות, ועלווה בעצים. "תאורה ריאליסטית" מכבה את העיבוד הכבד במחשבים חלשים. במשקפת ה־AO כבוי.</li>
+      <li>מראה ריאליסטי: שמיים פיזיקליים ותאורה סביבתית לפי שעת השמש, הצללה סביבתית (AO), זכוכית ומים שקופים עם השתקפויות, ועלווה בעצים. הריהוט נבנה מחדש עם כריות רכות, פינות מעוגלות, רגליים עגולות, וילונות עם קפלים, אריג ועץ טבעי. "תאורה ריאליסטית" מכבה את העיבוד הכבד במחשבים חלשים. במשקפת ה־AO כבוי.</li>
     </ul>
   </details>
 </aside>
@@ -153,7 +153,8 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
+import { toCreasedNormals, mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 {
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
@@ -230,7 +231,7 @@ gtao.blendIntensity = 0.85;
 gtao.updateGtaoMaterial({ radius: 0.6, distanceExponent: 1.4, thickness: 1.2, scale: 1, samples: 16, distanceFallOff: 1 });
 gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 16 });
 composer.addPass(gtao);
-const bloom = new UnrealBloomPass(new THREE.Vector2(4, 4), 0.18, 0.45, 0.92);
+const bloom = new UnrealBloomPass(new THREE.Vector2(4, 4), 0.06, 0.4, 0.99);
 composer.addPass(bloom);
 composer.addPass(new OutputPass());
 const AO_HIDE = [];
@@ -393,6 +394,165 @@ async function getGLB() {
 }
 
 
+// ================= PHOTOREAL: furniture rebuild =================
+// The furniture in the GLB is made of plain boxes. Each axis-aligned box is rebuilt as a soft
+// rounded shape (cushions, mattresses, pillows), an eased-edge board (wood, cabinets), a round leg,
+// or a pleated curtain, then re-merged per material with world-scale box UVs.
+const FURN_SOFT = /^(fab_beige|fab_gray|fab_teal|fab_terra|linen|duvet)$/;
+const FURN_HARD = /^(oak|walnut|lacquer|cab|quartz|white|black|steel|brass|art|mirror|ceramic|slats|subway|frame)$/;
+const UVS = { fab_beige: 0.6, fab_gray: 0.6, fab_teal: 0.6, fab_terra: 0.6, linen: 0.6, duvet: 0.6, curtain: 0.6, rug1: 0.6, rug2: 0.6, oak: 1, walnut: 1, slats: 0.512, quartz: 3, subway: 0.6, art: 1 };
+function boxUV(geo, s, origin) {
+  const p = geo.attributes.position, n = geo.attributes.normal, uv = new Float32Array(p.count * 2);
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i) + origin.x, y = p.getY(i) + origin.y, z = p.getZ(i) + origin.z;
+    const ax = Math.abs(n.getX(i)), ay = Math.abs(n.getY(i)), az = Math.abs(n.getZ(i));
+    let u, v;
+    if (ay >= ax && ay >= az) { u = x; v = z; } else if (ax >= az) { u = z; v = y; } else { u = x; v = y; }
+    uv[i * 2] = u / s; uv[i * 2 + 1] = v / s;
+  }
+  geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+}
+function pleatGeo(w, h, d, alongX) {
+  // a hanging curtain with soft folds, filling the box footprint
+  const L = alongX ? w : d, T = alongX ? d : w, folds = Math.max(2, Math.round(L / 0.11));
+  const g = new THREE.PlaneGeometry(L, h, folds * 8, 1), p = g.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const t = (p.getX(i) / L + 0.5) * folds * Math.PI * 2;
+    p.setZ(i, Math.sin(t) * T * 0.42);
+  }
+  g.computeVertexNormals();
+  if (!alongX) g.rotateY(Math.PI / 2);
+  return g;
+}
+function softBox(w, h, d, matName) {
+  const m = Math.min(w, h, d);
+  if (FURN_SOFT.test(matName)) {
+    const r = Math.min(m * 0.48, matName === 'duvet' ? 0.025 : 0.09);
+    const g = new RoundedBoxGeometry(w, h, d, 4, r);
+    // cushions and pillows bulge a little on their broad faces
+    const p = g.attributes.position, hx = w / 2, hy = h / 2, hz = d / 2;
+    const thin = h <= Math.min(w, d) ? 'y' : w <= d ? 'x' : 'z';
+    for (let i = 0; i < p.count; i++) {
+      const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+      if (thin === 'y') { const k = (1 - (x / hx) ** 2) * (1 - (z / hz) ** 2); p.setY(i, y * (1 + 0.28 * k)); }
+      else if (thin === 'x') { const k = (1 - (y / hy) ** 2) * (1 - (z / hz) ** 2); p.setX(i, x * (1 + 0.28 * k)); }
+      else { const k = (1 - (x / hx) ** 2) * (1 - (y / hy) ** 2); p.setZ(i, z * (1 + 0.28 * k)); }
+    }
+    g.computeVertexNormals();
+    return g;
+  }
+  const dims = [w, h, d].sort((a, b) => a - b);
+  // thin legs and rails become round
+  if (/^(black|steel|brass|oak|walnut)$/.test(matName) && dims[1] < 0.065 && dims[0] / dims[1] > 0.6 && dims[2] > 0.15) {
+    const r = (dims[0] + dims[1]) / 4, len = dims[2];
+    const g = new THREE.CylinderGeometry(r, r, len, 16, 1);
+    if (w === dims[2]) g.rotateZ(Math.PI / 2); else if (d === dims[2]) g.rotateX(Math.PI / 2);
+    return g;
+  }
+  if (m < 0.004) return new THREE.BoxGeometry(w, Math.max(h, 0.002), d);
+  const r = Math.min(m * 0.3, /^(lacquer|cab|white)$/.test(matName) ? 0.012 : 0.008);
+  return new RoundedBoxGeometry(w, h, d, 2, r);
+}
+function rebuildFurniture(mesh) {
+  const n = mesh.name, matName = n.split('__')[1];
+  if (!/_furn__|^site__(linen|oak|white)$/.test(n)) return false;
+  if (!(FURN_SOFT.test(matName) || FURN_HARD.test(matName) || /^(curtain|rug1|rug2)$/.test(matName))) return false;
+  let geo = mesh.geometry; const pos = geo.attributes.position, idx = geo.index;
+  if (!idx) return false;
+  // walk the triangle list: 12 consecutive triangles that exactly fill an axis-aligned box are one box
+  const T = idx.count / 3, P = new Float32Array(T * 9);
+  for (let t = 0; t < T * 3; t++) { const vi = idx.getX(t); P[t * 3] = pos.getX(vi); P[t * 3 + 1] = pos.getY(vi); P[t * 3 + 2] = pos.getZ(vi); }
+  const parts = [], s = UVS[matName] || 1, mn = new THREE.Vector3(), mx = new THREE.Vector3();
+  const isBoxAt = t0 => {
+    if (t0 + 12 > T) return false;
+    mn.set(Infinity, Infinity, Infinity); mx.set(-Infinity, -Infinity, -Infinity);
+    for (let k = t0 * 9; k < (t0 + 12) * 9; k += 3) { mn.x = Math.min(mn.x, P[k]); mn.y = Math.min(mn.y, P[k + 1]); mn.z = Math.min(mn.z, P[k + 2]); mx.x = Math.max(mx.x, P[k]); mx.y = Math.max(mx.y, P[k + 1]); mx.z = Math.max(mx.z, P[k + 2]); }
+    const corners = new Set();
+    for (let k = t0 * 9; k < (t0 + 12) * 9; k += 3) {
+      const bx = Math.abs(P[k] - mn.x) < 2e-3 ? 0 : Math.abs(P[k] - mx.x) < 2e-3 ? 1 : -1;
+      const by = Math.abs(P[k + 1] - mn.y) < 2e-3 ? 0 : Math.abs(P[k + 1] - mx.y) < 2e-3 ? 1 : -1;
+      const bz = Math.abs(P[k + 2] - mn.z) < 2e-3 ? 0 : Math.abs(P[k + 2] - mx.z) < 2e-3 ? 1 : -1;
+      if (bx < 0 || by < 0 || bz < 0) return false; corners.add(bx * 4 + by * 2 + bz);
+    }
+    return corners.size === 8;
+  };
+  let other = [];
+  const flushOther = () => {
+    if (!other.length) return;
+    const sub = new THREE.BufferGeometry(); sub.setAttribute('position', new THREE.BufferAttribute(new Float32Array(other), 3));
+    const g = toCreasedNormals(sub, THREE.MathUtils.degToRad(52)); boxUV(g, s, new THREE.Vector3()); parts.push(g); other = [];
+  };
+  for (let t = 0; t < T;) {
+    if (isBoxAt(t)) {
+      flushOther();
+      const w = mx.x - mn.x, h = mx.y - mn.y, d = mx.z - mn.z, c = mn.clone().add(mx).multiplyScalar(0.5);
+      let g = matName === 'curtain' ? pleatGeo(w, h, d, w >= d) : softBox(w, h, d, matName);
+      g = g.index ? g.toNonIndexed() : g;
+      g.deleteAttribute('uv'); boxUV(g, s, c); g.translate(c.x, c.y, c.z);
+      for (const a of Object.keys(g.attributes)) if (!/^(position|normal|uv)$/.test(a)) g.deleteAttribute(a);
+      parts.push(g); t += 12;
+    } else { for (let k = t * 9; k < (t + 1) * 9; k++) other.push(P[k]); t++; }
+  }
+  flushOther();
+  if (!parts.length) return false;
+  const merged = mergeGeometries(parts, false);
+  if (!merged) return false;
+  mesh.geometry.dispose(); mesh.geometry = merged;
+  mesh.material.flatShading = false; mesh.material.needsUpdate = true;
+  mesh.userData.rebuilt = true;
+  return true;
+}
+// woven fabric normal map
+function weaveNormal() {
+  const S = 128, c = document.createElement('canvas'); c.width = c.height = S;
+  const g = c.getContext('2d'), im = g.createImageData(S, S), d = im.data, th = 8;
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const cx = Math.floor(x / th), cy = Math.floor(y / th), over = (cx + cy) % 2;
+    const fx = (x % th) / th - 0.5, fy = (y % th) / th - 0.5;
+    let nx = 0, ny = 0;
+    if (over) { nx = Math.sin(fx * Math.PI) * 0.7; ny = -fy * 0.5; } else { ny = Math.sin(fy * Math.PI) * 0.7; nx = -fx * 0.5; }
+    nx += (Math.random() - 0.5) * 0.25; ny += (Math.random() - 0.5) * 0.25;
+    const l = Math.hypot(nx, ny, 1), i = (y * S + x) * 4;
+    d[i] = (nx / l * .5 + .5) * 255; d[i + 1] = (ny / l * .5 + .5) * 255; d[i + 2] = (1 / l * .5 + .5) * 255; d[i + 3] = 255;
+  }
+  g.putImageData(im, 0, 0);
+  const t = new THREE.CanvasTexture(c); t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = maxAniso; return t;
+}
+const fabricMats = new Map();
+function fabricMaterial(old, weave, kind) {
+  if (fabricMats.has(old)) return fabricMats.get(old);
+  const m = new THREE.MeshPhysicalMaterial({
+    name: old.name, map: old.map, color: old.color.clone(), roughness: kind === 'curtain' ? 0.9 : 0.95, metalness: 0,
+    normalMap: weave, normalScale: new THREE.Vector2(kind === 'rug' ? 1.2 : 0.55, kind === 'rug' ? 1.2 : 0.55),
+    sheen: 1, sheenRoughness: kind === 'linen' ? 0.6 : 0.8, sheenColor: old.color.clone().lerp(new THREE.Color(1, 1, 1), 0.45),
+    side: kind === 'curtain' ? THREE.DoubleSide : THREE.FrontSide, envMap: old.envMap, envMapIntensity: old.envMapIntensity,
+  });
+  if (kind === 'curtain') { m.transmission = 0; m.transparent = true; m.opacity = 0.93; }
+  // fine weave repeats every few centimetres; the base texture is 0.6 m per unit
+  weave.repeat.set(14, 14);
+  fabricMats.set(old, m); return m;
+}
+// ================= /furniture =================
+// continuous wood grain for furniture (planks look wrong on a table or a chair)
+function grainTexture(light, dark) {
+  const W = 1024, H = 256, c = document.createElement('canvas'); c.width = W; c.height = H;
+  const g = c.getContext('2d'), im = g.createImageData(W, H), d = im.data;
+  const L = new THREE.Color(light), D = new THREE.Color(dark), C = new THREE.Color();
+  const wob = new Float32Array(W).map((_, x) => Math.sin(x / W * Math.PI * 2 * 2) * 2.2 + Math.sin(x / W * Math.PI * 2 * 5 + 1.3) * 0.9);
+  const rowN = new Float32Array(H).map(() => Math.random());
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const yy = y + wob[x] * (0.6 + 0.4 * Math.sin(y * 0.05));
+    const ring = 0.5 + 0.5 * Math.sin(yy * 0.9 + Math.sin(yy * 0.045) * 4);
+    const fine = rowN[((Math.round(yy) % H) + H) % H];
+    const t = Math.min(1, Math.max(0, ring ** 4 * 0.4 + fine * 0.3 + (Math.random() - 0.5) * 0.05));
+    C.copy(L).lerp(D, t); const i = (y * W + x) * 4;
+    d[i] = C.r * 255; d[i + 1] = C.g * 255; d[i + 2] = C.b * 255; d[i + 3] = 255;
+  }
+  g.putImageData(im, 0, 0);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; t.anisotropy = maxAniso;
+  return t;
+}
+
 // ================= PHOTOREAL: materials and foliage =================
 const TEXL = new THREE.TextureLoader();
 function embTex(key, srgb, rx, ry) {
@@ -523,8 +683,10 @@ function photoModel(sceneRoot) {
   for (const o of meshes) {
     const n = o.name || o.parent.name, mat = n.split('__')[1] || '';
     const interior = /^(g_|f_|b_|ceiling|stairs)/.test(n);
+    rebuildFurniture(o);
     // smooth curved furniture, pots, trees and cars; keep hard edges crisp
-    if (!/^(g_walls|f_walls|b_walls|g_floor|b_floor|far|g_finish|f_finish|b_finish|roof|ceiling__(slab|roofpave|wall)|site__(grass|paving|pavers|deck|stone|coping|concrete))/.test(n)) {
+    if (o.userData.rebuilt) { }
+    else if (!/^(g_walls|f_walls|b_walls|g_floor|b_floor|far|g_finish|f_finish|b_finish|roof|ceiling__(slab|roofpave|wall)|site__(grass|paving|pavers|deck|stone|coping|concrete))/.test(n)) {
       try { o.geometry = toCreasedNormals(o.geometry, THREE.MathUtils.degToRad(52)); o.material.flatShading = false; o.material.needsUpdate = true; } catch (e) { }
     } else if (!o.geometry.attributes.normal) { o.geometry.computeVertexNormals(); o.material.flatShading = false; o.material.needsUpdate = true; }
     if (/__glass$/.test(n) && mat === 'glass') {
@@ -549,11 +711,10 @@ function photoModel(sceneRoot) {
       case 'bathtile': case 'walltile': case 'subway': case 'pooltile': m.roughness = 0.12; m.normalMap = normalFrom(m.map, 4, 0); m.normalScale.set(0.6, 0.6); break;
       case 'stone': case 'coping': case 'paving': case 'pavers': case 'sidewalk': m.normalMap = normalFrom(m.map, 5, 1); m.normalScale.set(1.4, 1.4); break;
       case 'concrete': case 'asphalt': case 'roofpave': case 'slab': case 'sand': m.normalMap = normalFrom(m.map, 4, 1); m.normalScale.set(0.9, 0.9); break;
-      case 'oak': case 'walnut': case 'slats': case 'door': m.normalMap = normalFrom(m.map, 2.5, 0); m.normalScale.set(0.35, 0.35); m.roughness = Math.min(m.roughness, 0.5); break;
+      case 'oak': case 'walnut': { const oak = m.name === 'oak'; m.map = grainTexture(oak ? 0xd8b98e : 0xb07d58, oak ? 0xb38a5c : 0x86593a); m.map.repeat.set(1, 1.5); m.color.set(0xffffff); m.bumpMap = m.map; m.bumpScale = 0.25; m.roughness = oak ? 0.55 : 0.45; break; }
+      case 'slats': case 'door': m.normalMap = normalFrom(m.map, 2.5, 0); m.normalScale.set(0.35, 0.35); m.roughness = Math.min(m.roughness, 0.5); break;
       case 'wall': case 'floor': case 'paint_white': case 'paint_blue': case 'paint_sage': case 'paint_sand': case 'paint_terra':
         m.normalMap = plasterN(); m.normalMap.repeat.set(2, 2); m.normalScale.set(0.18, 0.18); m.roughness = 0.88; break;
-      case 'curtain': case 'linen': case 'duvet': case 'fab_beige': case 'fab_gray': case 'fab_teal': case 'fab_terra': case 'rug1': case 'rug2':
-        m.normalMap = normalFrom(m.map, 3, 0); m.normalScale.set(0.6, 0.6); m.roughness = 1; break;
       case 'quartz': m.roughness = 0.12; break;
       case 'steel': m.roughness = 0.28; m.metalness = 0.95; m.color.set(0xc9ccd0); break;
       case 'brass': m.roughness = 0.25; m.metalness = 1; break;
@@ -569,6 +730,12 @@ function photoModel(sceneRoot) {
       case 'trunk': m.normalMap = plasterN(); m.normalScale.set(1.2, 1.2); m.color.set(0x5b4636); break;
     }
     m.needsUpdate = true;
+  }
+  const weave = weaveNormal();
+  for (const o of meshes) {
+    const mn = (o.name.split('__')[1] || '');
+    if (/^(fab_beige|fab_gray|fab_teal|fab_terra|linen|duvet|curtain|rug1|rug2)$/.test(mn) && !o.material.isMeshPhysicalMaterial)
+      o.material = fabricMaterial(o.material, weave, mn === 'curtain' ? 'curtain' : /^rug/.test(mn) ? 'rug' : mn === 'linen' ? 'linen' : 'fabric');
   }
   for (const o of meshes) if (/__canopy$/.test(o.name)) addFoliage(o);
   // wide desert floor to the horizon
